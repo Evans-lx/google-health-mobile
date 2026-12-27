@@ -28,6 +28,12 @@ export function getConfig() {
   const encryptionKey = Buffer.from(required("TOKEN_ENCRYPTION_KEY"), "hex");
   if (encryptionKey.length !== 32) throw new Error("TOKEN_ENCRYPTION_KEY must be 64 hexadecimal characters");
   const baseUrl = publicUrl(required("PUBLIC_URL"));
+  // Both OAuth layers use the same store. Never silently fall back to Maps and
+  // an ephemeral disk on Render, even with a custom domain.
+  const databaseUrl = process.env.DATABASE_URL?.trim() || undefined;
+  if (!databaseUrl && (process.env.RENDER === "true" || new URL(baseUrl).hostname.endsWith(".onrender.com"))) {
+    throw new Error("DATABASE_URL is required on Render for persistent OAuth storage");
+  }
   return {
     port: Number(process.env.PORT ?? 3000),
     baseUrl,
@@ -36,7 +42,7 @@ export function getConfig() {
     serviceToken: required("SERVICE_TOKEN"),
     setupToken: required("SETUP_TOKEN"),
     encryptionKey,
-    databaseUrl: process.env.DATABASE_URL?.trim() || undefined,
+    databaseUrl,
     tokenFile: path.join(process.env.DATA_DIR ?? "./data", "google-token.enc"),
     redirectUri: `${baseUrl}/oauth/google/callback`,
     scopes

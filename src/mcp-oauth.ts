@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
-import { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
+import { createPool, initializeOnDemand, StorageUnavailable, transaction } from "./storage.js";
 import type { Config } from "./config.js";
-import { constantTimeEqual } from "./auth.js";
+import { authEvent, constantTimeEqual } from "./auth.js";
 
 const SCOPE = "health.read";
 const ACCESS_TOKEN_SECONDS = 60 * 60;
@@ -15,12 +16,22 @@ type CodeRecord = {
   resource: string; scope: string; expiresAt: number;
 };
 type TokenRecord = { tokenHash: string; clientId: string; scope: string; resource: string; expiresAt: number };
+type Grant = Pick<TokenRecord, "clientId" | "scope" | "resource" | "expiresAt">;
+type AccessResult = "valid" | "missing" | "malformed" | "expired" | "unknown" | "binding_mismatch";
+type AccessCheck = { outcome: AccessResult | "legacy"; expiresAt?: number };
+export type McpConnection = {
+  auth_method: "oauth" | "service_token";
+  expires_at: string | null;
+  storage: "postgres" | "local";
+};
 
 export class McpOAuthServer {
   readonly issuer: string;
   readonly resource: string;
   private readonly pool?: Pool;
-  private initialized?: Promise<void>;
+  private readonly ensureTables = initializeOnDemand(async () => {
+    if (this.pool) await initializeTables(this.pool);
+  });
   private readonly clients = new Map<string, ClientRecord>();
   private readonly codes = new Map<string, CodeRecord>();
   private readonly accessTokens = new Map<string, TokenRecord>();
@@ -29,8 +40,11 @@ export class McpOAuthServer {
   constructor(private readonly config: Config) {
     this.issuer = config.baseUrl;
     this.resource = `${config.baseUrl}/mcp`;
-    if (config.databaseUrl) this.pool = new Pool({ connectionString: config.databaseUrl, max: 2 });
+    if (config.databaseUrl) this.pool = createPool(config.databaseUrl);
   }
+
+  async close() { await this.pool?.end(); }
+  async prepare() { await this.ensureTables(); }
 
   protectedResourceMetadata() {
     return {
@@ -123,89 +137,157 @@ export class McpOAuthServer {
     return redirect.toString();
   }
 
-  async token(body: unknown): Promise<Record<string, unknown>> {
+  async token(body: unknown, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const input = object(body);
     const grantType = stringValue(input.grant_type);
-    if (grantType === "authorization_code") return this.exchangeAuthorizationCode(input);
-    if (grantType === "refresh_token") return this.exchangeRefreshToken(input);
+    if (grantType === "authorization_code" || grantType === "refresh_token") {
+      return this.exchange(input, grantType === "refresh_token" ? "refresh" : "code", signal);
+    }
     throw oauthError("unsupported_grant_type", "Supported grants: authorization_code, refresh_token", 400);
   }
 
   async isAccessTokenValid(token: string): Promise<boolean> {
-    if (!token) return false;
-    const tokenHash = hash(token);
-    if (this.pool) {
-      await this.ensureTables();
-      const result = await this.pool.query("SELECT 1 FROM mcp_oauth_tokens WHERE token_hash=$1 AND token_type='access' AND expires_at > now()", [tokenHash]);
-      return result.rowCount === 1;
-    }
-    const record = this.accessTokens.get(tokenHash);
-    return Boolean(record && record.expiresAt > Date.now() && record.resource === this.resource);
+    return (await this.checkAccess(token)).outcome === "valid";
   }
 
-  challenge(): string {
-    return `Bearer resource_metadata="${this.config.baseUrl}/.well-known/oauth-protected-resource", scope="${SCOPE}"`;
+  private async checkAccess(token: string): Promise<AccessCheck> {
+    if (!token) return { outcome: "missing" };
+    const tokenHash = hash(token);
+    let record: Pick<Grant, "resource" | "scope" | "expiresAt"> | undefined;
+    if (this.pool) {
+      await this.ensureTables();
+      const result = await this.pool.query<{ expires_at: Date; expired: boolean; resource: string; scope: string }>(
+        "SELECT expires_at, expires_at <= now() AS expired, resource, scope FROM mcp_oauth_tokens WHERE token_hash=$1 AND token_type='access'",
+        [tokenHash]);
+      const row = result.rows[0];
+      if (row?.expired) return { outcome: "expired" };
+      if (row) record = { resource: row.resource, scope: row.scope, expiresAt: row.expires_at.getTime() };
+    } else record = this.accessTokens.get(tokenHash);
+    if (!record) return { outcome: "unknown" };
+    if (!(record.expiresAt > Date.now())) return { outcome: "expired" };
+    if (record.resource !== this.resource || record.scope !== SCOPE) return { outcome: "binding_mismatch" };
+    return { outcome: "valid", expiresAt: record.expiresAt };
+  }
+
+  challenge(invalid = false): string {
+    const metadata = `Bearer resource_metadata="${this.config.baseUrl}/.well-known/oauth-protected-resource", scope="${SCOPE}"`;
+    return invalid ? metadata + ', error="invalid_token"' : metadata;
   }
 
   requireMcpToken() {
     return async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const token = req.header("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+        const header = req.header("authorization");
+        const token = header?.match(/^Bearer +([^\s,]+)$/i)?.[1] ?? "";
         const validLegacyToken = token.length > 0 && constantTimeEqual(token, this.config.serviceToken);
-        if (!validLegacyToken && !(await this.isAccessTokenValid(token))) {
-          res.setHeader("WWW-Authenticate", this.challenge());
-          res.status(401).json({ error: "unauthorized" });
+        const check: AccessCheck = validLegacyToken ? { outcome: "legacy" }
+          : header && !token ? { outcome: "malformed" } : await this.checkAccess(token);
+        authEvent("bearer", check.outcome);
+        if (check.outcome !== "legacy" && check.outcome !== "valid") {
+          res.setHeader("WWW-Authenticate", this.challenge(Boolean(token)));
+          res.setHeader("Cache-Control", "no-store");
+          res.status(401).json({ error: token ? "invalid_token" : "unauthorized" });
           return;
         }
-        next();
-      } catch (error) { next(error); }
+        res.locals.mcp = {
+          auth_method: validLegacyToken ? "service_token" : "oauth",
+          expires_at: check.expiresAt ? new Date(check.expiresAt).toISOString() : null,
+          storage: this.pool ? "postgres" : "local"
+        } satisfies McpConnection;
+      } catch {
+        authEvent("bearer", "unavailable");
+        res.setHeader("Retry-After", "3");
+        res.status(503).json({ error: "temporarily_unavailable" });
+        return;
+      }
+      next();
     };
   }
 
-  private async exchangeAuthorizationCode(input: Record<string, unknown>) {
-    const code = stringValue(input.code);
+  private async exchange(input: Record<string, unknown>, kind: "code" | "refresh", signal?: AbortSignal) {
+    const raw = stringValue(kind === "code" ? input.code : input.refresh_token);
     const clientId = stringValue(input.client_id);
-    const redirectUri = stringValue(input.redirect_uri);
+    const redirect = stringValue(input.redirect_uri);
     const verifier = stringValue(input.code_verifier);
-    if (!code || !clientId || !redirectUri || !verifier) throw oauthError("invalid_request", "code, client_id, redirect_uri and code_verifier are required", 400);
-    const record = await this.consumeCode(hash(code));
-    if (!record || record.expiresAt <= Date.now()) throw oauthError("invalid_grant", "Authorization code is invalid or expired", 400);
-    if (record.clientId !== clientId || record.redirectUri !== redirectUri) throw oauthError("invalid_grant", "Authorization code does not match this client", 400);
-    const actualChallenge = crypto.createHash("sha256").update(verifier).digest("base64url");
-    if (!constantTimeEqual(actualChallenge, record.codeChallenge)) throw oauthError("invalid_grant", "PKCE verification failed", 400);
-    return this.issueTokenPair(record.clientId, record.scope, record.resource);
-  }
+    const checkAbort = () => {
+      if (signal?.aborted) throw oauthError("temporarily_unavailable", "Request was cancelled", 503);
+    };
+    if (!raw || !clientId || (kind === "code" && (!redirect || !verifier))) {
+      authEvent(kind, !clientId ? "missing_client_id" : "invalid_request");
+      throw oauthError("invalid_request", kind === "refresh" ? "refresh_token and client_id are required"
+        : "code, client_id, redirect_uri and code_verifier are required");
+    }
+    if (input.resource !== undefined && input.resource !== "" && input.resource !== this.resource) {
+      authEvent(kind, "binding_mismatch");
+      throw oauthError("invalid_target", "Invalid resource");
+    }
+    if (input.scope !== undefined && input.scope !== "" && input.scope !== SCOPE) {
+      authEvent(kind, "binding_mismatch");
+      throw oauthError("invalid_scope", "Invalid scope");
+    }
 
-  private async exchangeRefreshToken(input: Record<string, unknown>) {
-    const refreshToken = stringValue(input.refresh_token);
-    const clientId = stringValue(input.client_id);
-    if (!refreshToken || !clientId) throw oauthError("invalid_request", "refresh_token and client_id are required", 400);
-    const record = await this.consumeRefreshToken(hash(refreshToken));
-    if (!record || record.expiresAt <= Date.now() || record.clientId !== clientId) throw oauthError("invalid_grant", "Refresh token is invalid or expired", 400);
-    return this.issueTokenPair(record.clientId, record.scope, record.resource);
-  }
+    const key = hash(raw);
+    const reject = (reason: "expired" | "unknown" | "client_mismatch" | "binding_mismatch" | "pkce_failed"): never => {
+      authEvent(kind, reason);
+      throw oauthError("invalid_grant", "Grant is invalid or expired");
+    };
 
-  private async issueTokenPair(clientId: string, scope: string, resource: string) {
-    const accessToken = randomToken(32);
-    const refreshToken = randomToken(40);
-    const now = Date.now();
-    await this.saveTokens([
-      { tokenHash: hash(accessToken), clientId, scope, resource, expiresAt: now + ACCESS_TOKEN_SECONDS * 1000, tokenType: "access" },
-      { tokenHash: hash(refreshToken), clientId, scope, resource, expiresAt: now + REFRESH_TOKEN_SECONDS * 1000, tokenType: "refresh" }
-    ]);
-    return { access_token: accessToken, token_type: "Bearer", expires_in: ACCESS_TOKEN_SECONDS, refresh_token: refreshToken, scope, resource };
+    const prepare = (record?: Grant & Partial<Pick<CodeRecord, "redirectUri" | "codeChallenge">>) => {
+      checkAbort();
+      if (!record) return reject("unknown");
+      if (record.expiresAt <= Date.now()) return reject("expired");
+      if (record.clientId !== clientId) return reject("client_mismatch");
+      if (record.resource !== this.resource || record.scope !== SCOPE) return reject("binding_mismatch");
+      if (kind === "code") {
+        if (record.redirectUri !== redirect) return reject("binding_mismatch");
+        const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+        if (!record.codeChallenge || !constantTimeEqual(challenge, record.codeChallenge)) return reject("pkce_failed");
+      }
+      return tokenPair(record);
+    };
+
+    if (!this.pool) {
+      // No await between validation and replacement in the single-process dev store.
+      const source = kind === "code" ? this.codes : this.refreshTokens;
+      const pair = prepare(source.get(key));
+      source.delete(key);
+      this.accessTokens.set(pair.access.tokenHash, pair.access);
+      this.refreshTokens.set(pair.refresh.tokenHash, pair.refresh);
+      return pair.response;
+    }
+
+    try {
+      checkAbort();
+      await this.ensureTables();
+      return await transaction(this.pool, async (db) => {
+        checkAbort();
+        // DELETE locks the row. Rolling back before commit restores the grant,
+        // including on a failed binding check or a cancelled cold-start request.
+        const grant = await consumeGrant(db, kind, key);
+        const pair = prepare(grant);
+        await insertPair(db, pair);
+        checkAbort();
+        return pair.response;
+      });
+    } catch (error) {
+      if (isOAuthError(error)) throw error;
+      authEvent(kind, "unavailable");
+      throw new StorageUnavailable();
+    }
   }
 
   private async saveClient(client: ClientRecord) {
     if (!this.pool) { this.clients.set(client.clientId, client); return; }
     await this.ensureTables();
-    await this.pool.query("INSERT INTO mcp_oauth_clients (client_id, redirect_uris, client_name) VALUES ($1, $2::jsonb, $3)", [client.clientId, JSON.stringify(client.redirectUris), client.clientName ?? null]);
+    await this.pool.query("INSERT INTO mcp_oauth_clients (client_id, redirect_uris, client_name) VALUES ($1, $2::jsonb, $3)",
+      [client.clientId, JSON.stringify(client.redirectUris), client.clientName ?? null]).catch(storageError);
   }
 
   private async getClient(clientId: string): Promise<ClientRecord | null> {
     if (!this.pool) return this.clients.get(clientId) ?? null;
     await this.ensureTables();
-    const result = await this.pool.query<{ client_id: string; redirect_uris: string[]; client_name: string | null }>("SELECT client_id, redirect_uris, client_name FROM mcp_oauth_clients WHERE client_id=$1", [clientId]);
+    const result = await this.pool.query<{ client_id: string; redirect_uris: string[]; client_name: string | null }>(
+      "SELECT client_id, redirect_uris, client_name FROM mcp_oauth_clients WHERE client_id=$1", [clientId]).catch(storageError);
     const row = result.rows[0];
     return row ? { clientId: row.client_id, redirectUris: row.redirect_uris, clientName: row.client_name ?? undefined } : null;
   }
@@ -213,45 +295,44 @@ export class McpOAuthServer {
   private async saveCode(record: CodeRecord) {
     if (!this.pool) { this.codes.set(record.codeHash, record); return; }
     await this.ensureTables();
-    await this.pool.query("INSERT INTO mcp_oauth_codes (code_hash, client_id, redirect_uri, code_challenge, resource, scope, expires_at) VALUES ($1,$2,$3,$4,$5,$6,to_timestamp($7))", [record.codeHash, record.clientId, record.redirectUri, record.codeChallenge, record.resource, record.scope, record.expiresAt / 1000]);
+    await this.pool.query("INSERT INTO mcp_oauth_codes (code_hash, client_id, redirect_uri, code_challenge, resource, scope, expires_at) VALUES ($1,$2,$3,$4,$5,$6,to_timestamp($7))",
+      [record.codeHash, record.clientId, record.redirectUri, record.codeChallenge, record.resource, record.scope, record.expiresAt / 1000]).catch(storageError);
   }
+}
 
-  private async consumeCode(codeHash: string): Promise<CodeRecord | null> {
-    if (!this.pool) { const record = this.codes.get(codeHash) ?? null; this.codes.delete(codeHash); return record; }
-    await this.ensureTables();
-    const result = await this.pool.query<{ client_id: string; redirect_uri: string; code_challenge: string; resource: string; scope: string; expires_at: Date }>("DELETE FROM mcp_oauth_codes WHERE code_hash=$1 RETURNING client_id, redirect_uri, code_challenge, resource, scope, expires_at", [codeHash]);
-    const row = result.rows[0];
-    return row ? { codeHash, clientId: row.client_id, redirectUri: row.redirect_uri, codeChallenge: row.code_challenge, resource: row.resource, scope: row.scope, expiresAt: row.expires_at.getTime() } : null;
-  }
+function storageError(): never { throw new StorageUnavailable(); }
 
-  private async saveTokens(records: Array<TokenRecord & { tokenType: "access" | "refresh" }>) {
-    if (!this.pool) {
-      for (const record of records) (record.tokenType === "access" ? this.accessTokens : this.refreshTokens).set(record.tokenHash, record);
-      return;
-    }
-    await this.ensureTables();
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      for (const record of records) await client.query("INSERT INTO mcp_oauth_tokens (token_hash, token_type, client_id, scope, resource, expires_at) VALUES ($1,$2,$3,$4,$5,to_timestamp($6))", [record.tokenHash, record.tokenType, record.clientId, record.scope, record.resource, record.expiresAt / 1000]);
-      await client.query("COMMIT");
-    } catch (error) { await client.query("ROLLBACK"); throw error; }
-    finally { client.release(); }
-  }
+async function consumeGrant(db: PoolClient, kind: "code" | "refresh", key: string) {
+  const sql = kind === "code"
+    ? "DELETE FROM mcp_oauth_codes WHERE code_hash=$1 RETURNING client_id, scope, resource, expires_at, redirect_uri, code_challenge"
+    : "DELETE FROM mcp_oauth_tokens WHERE token_hash=$1 AND token_type='refresh' RETURNING client_id, scope, resource, expires_at";
+  const { rows: [row] } = await db.query<{
+    client_id: string; scope: string; resource: string; expires_at: Date;
+    redirect_uri?: string; code_challenge?: string;
+  }>(sql, [key]);
+  if (!row) return undefined;
+  return {
+    clientId: row.client_id, scope: row.scope, resource: row.resource, expiresAt: row.expires_at.getTime(),
+    redirectUri: row.redirect_uri, codeChallenge: row.code_challenge
+  };
+}
 
-  private async consumeRefreshToken(tokenHash: string): Promise<TokenRecord | null> {
-    if (!this.pool) { const record = this.refreshTokens.get(tokenHash) ?? null; this.refreshTokens.delete(tokenHash); return record; }
-    await this.ensureTables();
-    const result = await this.pool.query<{ client_id: string; scope: string; resource: string; expires_at: Date }>("DELETE FROM mcp_oauth_tokens WHERE token_hash=$1 AND token_type='refresh' RETURNING client_id, scope, resource, expires_at", [tokenHash]);
-    const row = result.rows[0];
-    return row ? { tokenHash, clientId: row.client_id, scope: row.scope, resource: row.resource, expiresAt: row.expires_at.getTime() } : null;
-  }
+function tokenPair({ clientId, scope, resource }: Grant) {
+  const accessToken = randomToken(32);
+  const refreshToken = randomToken(40);
+  const now = Date.now();
+  const binding = { clientId, scope, resource };
+  return {
+    access: { ...binding, tokenHash: hash(accessToken), expiresAt: now + ACCESS_TOKEN_SECONDS * 1000 },
+    refresh: { ...binding, tokenHash: hash(refreshToken), expiresAt: now + REFRESH_TOKEN_SECONDS * 1000 },
+    response: { access_token: accessToken, token_type: "Bearer", expires_in: ACCESS_TOKEN_SECONDS, refresh_token: refreshToken, scope, resource }
+  };
+}
 
-  private ensureTables(): Promise<void> {
-    if (!this.pool) return Promise.resolve();
-    this.initialized ??= initializeTables(this.pool);
-    return this.initialized;
-  }
+async function insertPair(db: PoolClient, { access, refresh }: ReturnType<typeof tokenPair>) {
+  await db.query(`INSERT INTO mcp_oauth_tokens (token_hash, token_type, client_id, scope, resource, expires_at)
+    VALUES ($1, 'access', $3, $4, $5, to_timestamp($6)), ($2, 'refresh', $3, $4, $5, to_timestamp($7))`,
+    [access.tokenHash, refresh.tokenHash, access.clientId, access.scope, access.resource, access.expiresAt / 1000, refresh.expiresAt / 1000]);
 }
 
 type AuthorizationRequest = {
@@ -293,5 +374,7 @@ async function initializeTables(pool: Pool): Promise<void> {
     client_id text NOT NULL, scope text NOT NULL, resource text NOT NULL, expires_at timestamptz NOT NULL
   )`);
   await pool.query("DELETE FROM mcp_oauth_codes WHERE expires_at <= now()");
-  await pool.query("DELETE FROM mcp_oauth_tokens WHERE expires_at <= now()");
+  // Distinguish yesterday's expired bearer from a token never issued here, even
+  // after an overnight restart. Expired hashes are never accepted.
+  await pool.query("DELETE FROM mcp_oauth_tokens WHERE expires_at <= now() - interval '1 day'");
 }

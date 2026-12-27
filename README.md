@@ -36,15 +36,15 @@ openssl rand -base64 24
 docker compose up -d --build
 ```
 
-生产环境要在容器前放置 HTTPS 反向代理，并为 OAuth token 配置 PostgreSQL 或持久卷。不要直接公开 `3000` 端口；`docker-compose.yml` 默认只绑定本机。
+生产环境请使用 HTTPS 并配置 PostgreSQL。只挂载持久卷可以保留 Google 的加密文件，MCP 的动态客户端和令牌仍会随进程退出而消失。`docker-compose.yml` 默认只绑定本机，请勿直接公开 `3000` 端口。
 
 ### Render 部署
 
-仓库提供 `render.yaml` Blueprint，默认使用 Render 免费 Web Service 和 Neon 免费 PostgreSQL。先在 Neon 创建项目，把 pooled connection string 填入 Render 的 `DATABASE_URL`；OAuth token 会加密后保存在数据库中，不依赖 Render 的临时磁盘。
+仓库提供 `render.yaml` Blueprint。先在 Neon 创建 PostgreSQL 项目，将连接池地址通过 Render 的密钥设置保存为 `DATABASE_URL`。Render 上缺少这个变量时服务会拒绝启动。升级时保持数据库、`PUBLIC_URL`、加密密钥和其他密钥不变。MCP 凭证只保存摘要，Google 令牌以加密形式存储。
 
 创建 Blueprint 时，将 `.env` 中的 Google OAuth 配置和三个随机密钥复制到 Render Environment；不要上传 `.env` 文件。服务创建后，把 `PUBLIC_URL` 设置为 Render 分配的 HTTPS URL，并将同一地址配置为 Google OAuth 的精确回调：`https://你的Render域名/oauth/google/callback`。
 
-Render 免费实例会在空闲后休眠，首次请求可能需要等待几十秒；Neon 免费数据库也会在空闲时自动缩容。这不影响个人使用，只会让首次调用稍慢。
+Render 免费实例休眠后，首次请求可能需要等待约一分钟。短超时的调用方可以先无凭证请求 `GET /health`，等到收到包含 `ok: true` 和服务名的 JSON 再启动 OAuth 客户端。收到托管平台的加载页时应继续等待。数据库初始化失败后下次请求会重试。详见[两层授权排查与验证](docs/oauth-operations.md)。
 
 ## 2. 连接自己的 Google Health
 
@@ -84,14 +84,14 @@ MCP 地址为 `https://你的域名/mcp`。服务提供以下标准发现端点�
 /.well-known/oauth-authorization-server
 ```
 
-在 ChatGPT Developer mode 中添加此 MCP URL。ChatGPT 会通过动态客户端注册（DCR）创建 OAuth 客户端，并用授权码 + PKCE 连接。授权页要求输入 `SETUP_TOKEN` 作为个人连接密钥；该密钥只提交给你自己的服务，不会提供给模型。访问令牌有效期 1 小时，刷新令牌每次使用后轮换。
+在 ChatGPT Developer mode 中添加此 MCP URL。ChatGPT 会通过动态客户端注册（DCR）创建 OAuth 客户端，并用授权码 + PKCE 连接。授权页要求输入 `SETUP_TOKEN` 作为个人连接密钥。请只在自己的服务授权页输入。访问令牌有效期为 1 小时，每次刷新都会签发新的刷新令牌，有效期为 30 天。客户端应串行刷新，并在凭据库里一起替换新旧凭证。
 
 为兼容旧的 Custom GPT Actions 和开发工具，REST `/api/*` 与 MCP 仍接受原有 `SERVICE_TOKEN`。不要把它写入插件文件。
 
 ## 安全边界
 
 - 仅实现读取；没有写入或删除健康记录的工具。
-- 查询范围限制为 90 天，返回值递归移除常见身份、令牌和定位字段。
+- 单次查询最长 90 天。`total-calories`、`active-minutes` 和 `heart-rate` 按最多 14 天分段，服务会继续读取日汇总分页。返回值递归移除常见身份、令牌和定位字段。
 - Google refresh token 使用 AES-256-GCM 加密；务必备份加密密钥，丢失后只能重新授权。
 - 这是单用户版本。不要把同一个实例分享给多人；多人服务需要独立用户登录、数据库行级隔离和标准 MCP OAuth。
 - `SERVICE_TOKEN` 和 `SETUP_TOKEN` 都等同于敏感凭据。不要放到公开仓库、聊天消息、插件包或客户端日志。

@@ -1,7 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
+import { createPool, initializeOnDemand, StorageUnavailable, transaction } from "./storage.js";
 
 export type GoogleToken = {
   access_token: string;
@@ -13,11 +14,20 @@ export type GoogleToken = {
 
 export class EncryptedTokenStore {
   private readonly pool?: Pool;
-  private initialized?: Promise<void>;
+  private readonly ensureTable = initializeOnDemand(async () => {
+    await this.pool?.query(`CREATE TABLE IF NOT EXISTS oauth_tokens (
+      id text PRIMARY KEY,
+      envelope jsonb NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )`);
+  });
 
   constructor(private readonly file: string, private readonly key: Buffer, databaseUrl?: string) {
-    if (databaseUrl) this.pool = new Pool({ connectionString: databaseUrl, max: 2 });
+    if (databaseUrl) this.pool = createPool(databaseUrl);
   }
+
+  async close() { await this.pool?.end(); }
+  async prepare() { await this.ensureTable(); }
 
   async exists(): Promise<boolean> {
     if (this.pool) return (await this.read()) !== null;
@@ -27,9 +37,7 @@ export class EncryptedTokenStore {
   async read(): Promise<GoogleToken | null> {
     if (this.pool) {
       await this.ensureTable();
-      const result = await this.pool.query<{ envelope: Record<string, string> }>("SELECT envelope FROM oauth_tokens WHERE id = $1", ["google-health-personal"]);
-      if (!result.rows[0]) return null;
-      return this.decrypt(result.rows[0].envelope);
+      return this.readDatabase(this.pool, false);
     }
     try {
       const envelope = JSON.parse(await fs.readFile(this.file, "utf8")) as Record<string, string>;
@@ -41,15 +49,11 @@ export class EncryptedTokenStore {
   }
 
   async write(token: GoogleToken): Promise<void> {
-    const envelope = this.encrypt(token);
     if (this.pool) {
       await this.ensureTable();
-      await this.pool.query(
-        "INSERT INTO oauth_tokens (id, envelope, updated_at) VALUES ($1, $2::jsonb, now()) ON CONFLICT (id) DO UPDATE SET envelope = EXCLUDED.envelope, updated_at = now()",
-        ["google-health-personal", JSON.stringify(envelope)]
-      );
-      return;
+      return this.writeDatabase(this.pool, token);
     }
+    const envelope = this.encrypt(token);
     await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
     const temporary = `${this.file}.${process.pid}.tmp`;
     await fs.writeFile(temporary, JSON.stringify(envelope), { mode: 0o600 });
@@ -83,13 +87,38 @@ export class EncryptedTokenStore {
     return JSON.parse(plaintext) as GoogleToken;
   }
 
-  private ensureTable(): Promise<void> {
-    if (!this.pool) return Promise.resolve();
-    this.initialized ??= this.pool.query(`CREATE TABLE IF NOT EXISTS oauth_tokens (
-      id text PRIMARY KEY,
-      envelope jsonb NOT NULL,
-      updated_at timestamptz NOT NULL DEFAULT now()
-    )`).then(() => undefined);
-    return this.initialized;
+  private async readDatabase(db: Pool | PoolClient, lock: boolean) {
+    try {
+      const result = await db.query<{ envelope: Record<string, string> }>(
+        "SELECT envelope FROM oauth_tokens WHERE id = $1" + (lock ? " FOR UPDATE" : ""), ["google-health-personal"]);
+      return result.rows[0] ? this.decrypt(result.rows[0].envelope) : null;
+    } catch { throw new StorageUnavailable(); }
+  }
+
+  private async writeDatabase(db: Pool | PoolClient, token: GoogleToken) {
+    try {
+      await db.query(
+        "INSERT INTO oauth_tokens (id, envelope, updated_at) VALUES ($1, $2::jsonb, now()) ON CONFLICT (id) DO UPDATE SET envelope = EXCLUDED.envelope, updated_at = now()",
+        ["google-health-personal", JSON.stringify(this.encrypt(token))]
+      );
+    } catch { throw new StorageUnavailable(); }
+  }
+
+  // A row lock also serializes refreshes across replicas during rolling deploys.
+  // Re-read after acquiring it so a late refresh cannot overwrite a newer grant.
+  async refreshIfCurrent(previous: GoogleToken, exchange: (current: GoogleToken) => Promise<GoogleToken>) {
+    const refresh = async (db?: PoolClient) => {
+      const current = db ? await this.readDatabase(db, true) : await this.read();
+      if (!current?.access_token) throw new Error("Google Health is not connected.");
+      if (current.access_token !== previous.access_token || current.refresh_token !== previous.refresh_token
+        || current.expires_at !== previous.expires_at) return current;
+      const next = await exchange(current);
+      if (db) await this.writeDatabase(db, next);
+      else await this.write(next);
+      return next;
+    };
+    if (!this.pool) return refresh();
+    await this.ensureTable();
+    return transaction(this.pool, refresh);
   }
 }

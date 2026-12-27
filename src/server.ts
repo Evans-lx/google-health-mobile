@@ -1,11 +1,16 @@
 import express from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { getConfig } from "./config.js";
-import { issueState, requireServiceToken, constantTimeEqual, verifyState } from "./auth.js";
+import { authEvent, issueState, requireServiceToken, constantTimeEqual, verifyState } from "./auth.js";
 import { GoogleHealthClient } from "./google-health.js";
 import { createMcpServer } from "./mcp.js";
 import { openApi } from "./openapi.js";
 import { isOAuthError, McpOAuthServer } from "./mcp-oauth.js";
+import { StorageUnavailable } from "./storage.js";
+
+// A coarse timestamp lets operators verify an actual restart, without exposing
+// a hostname, user, credential, or a database endpoint.
+const startedAt = new Date(Math.floor(Date.now() / 60_000) * 60_000).toISOString();
 
 export function createApp() {
   const config = getConfig();
@@ -25,7 +30,8 @@ export function createApp() {
 <p>OAuth tokens are encrypted at rest. This service does not sell health data, is not affiliated with Google or Fitbit, and is not a medical device.</p>
 <nav><a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></nav>
 </main></body></html>`));
-  app.get("/health", (_req, res) => res.json({ ok: true, service: "google-health-mobile" }));
+  app.get("/health", (_req, res) => res.set("Cache-Control", "no-store")
+    .json({ ok: true, service: "google-health-mobile", started_at: startedAt }));
   app.get("/openapi.json", (_req, res) => res.json(openApi(config.baseUrl)));
   app.get("/privacy", (_req, res) => res.type("html").send(page("Privacy", "Health data is fetched only after your Google consent. OAuth tokens are encrypted at rest. This personal service does not sell health data. Disconnecting deletes the locally stored token.")));
   app.get("/terms", (_req, res) => res.type("html").send(page("Terms", "This unofficial, read-only beta connector is not affiliated with Google or Fitbit. It is not a medical device and does not provide medical advice.")));
@@ -60,11 +66,24 @@ export function createApp() {
     }
   });
   app.post("/oauth/token", async (req, res) => {
+    const controller = new AbortController();
+    res.once("close", () => {
+      if (!res.writableFinished) controller.abort();
+    });
+    const kind = req.body?.grant_type === "refresh_token" ? "refresh" : "code";
     try {
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("Pragma", "no-cache");
-      res.json(await oauth.token(req.body));
-    } catch (error) { sendOAuthError(res, error); }
+      if ((req.destroyed && !req.complete) || res.destroyed) controller.abort();
+      const tokens = await oauth.token(req.body, controller.signal);
+      if (controller.signal.aborted) { authEvent(kind, "response_lost"); return; }
+      res.once("finish", () => authEvent(kind, "success"));
+      res.once("close", () => { if (!res.writableFinished) authEvent(kind, "response_lost"); });
+      res.json(tokens);
+    } catch (error) {
+      if (controller.signal.aborted) { authEvent(kind, "cancelled"); return; }
+      sendOAuthError(res, error);
+    }
   });
 
   app.get("/connect", (req, res) => {
@@ -79,7 +98,7 @@ export function createApp() {
       if (!code || !verifyState(config, state)) return res.status(400).type("text").send("Invalid or expired OAuth response");
       await client.exchangeCode(code);
       res.type("html").send(page("Connected", "Google Health is connected. You may close this page and return to ChatGPT."));
-    } catch (error) { res.status(500).type("text").send(`Connection failed: ${escapeHtml((error as Error).message)}`); }
+    } catch { res.status(502).type("text").send("Google Health connection failed. Try again later."); }
   });
 
   const api = express.Router();
@@ -100,7 +119,7 @@ export function createApp() {
     res.status(204).end();
   });
   app.post("/mcp", oauth.requireMcpToken(), async (req, res) => {
-    const server = createMcpServer(client);
+    const server = createMcpServer(client, { ...res.locals.mcp, server_started_at: startedAt });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     try { await server.connect(transport); await transport.handleRequest(req, res, req.body); }
     catch { if (!res.headersSent) res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null }); }
@@ -108,10 +127,15 @@ export function createApp() {
   });
 
   app.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    const status = /must|invalid|unsupported|range/i.test(error.message) ? 400 : 502;
-    res.status(status).json({ error: error.message.replace(/(access_token|refresh_token|client_secret)[^,}]*/gi, "$1=[redacted]").slice(0, 500) });
+    if (error instanceof StorageUnavailable) {
+      res.setHeader("Retry-After", "3");
+      res.status(503).json({ error: "temporarily_unavailable" });
+      return;
+    }
+    const badRequest = error instanceof SyntaxError || /must|invalid|unsupported|range/i.test(error.message);
+    res.status(badRequest ? 400 : 502).json({ error: badRequest ? "invalid_request" : "upstream_unavailable" });
   });
-  return { app, config, oauth };
+  return { app, config, oauth, client };
 }
 
 function page(title: string, body: string) { return `<!doctype html><meta name="viewport" content="width=device-width"><title>${escapeHtml(title)}</title><main style="max-width:680px;margin:10vh auto;font:18px system-ui;padding:24px"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p></main>`; }
@@ -140,6 +164,11 @@ function authorizationPage(request: {
 }
 
 function sendOAuthError(res: express.Response, error: unknown) {
+  if (error instanceof StorageUnavailable) {
+    res.setHeader("Retry-After", "3");
+    res.status(503).json({ error: "temporarily_unavailable", error_description: "Please retry later" });
+    return;
+  }
   if (isOAuthError(error)) {
     res.status(error.status).json({ error: error.oauthCode, error_description: error.message });
     return;
@@ -148,6 +177,20 @@ function sendOAuthError(res: express.Response, error: unknown) {
 }
 
 if (process.env.NODE_ENV !== "test") {
-  const { app, config } = createApp();
-  app.listen(config.port, "0.0.0.0", () => console.log(`Google Health Mobile listening on :${config.port}`));
+  const { app, config, oauth, client } = createApp();
+  console.info(JSON.stringify({ event: "oauth_store", backend: config.databaseUrl ? "postgres" : "local" }));
+  // Warm the pools once per boot. Liveness probes never poll Postgres or Google.
+  if (config.databaseUrl) {
+    void Promise.all([oauth.prepare(), client.store.prepare()]).catch(() => {
+      console.warn('{"event":"storage","outcome":"initialization_failed"}');
+    });
+  }
+  const listener = app.listen(config.port, "0.0.0.0", () => console.log(`Google Health Mobile listening on :${config.port}`));
+  process.once("SIGTERM", () => {
+    // Stop accepting work before we close the pools. Let in-flight token
+    // responses finish while the old instance drains during a Render deploy.
+    listener.close(async () => {
+      await Promise.allSettled([oauth.close(), client.store.close()]);
+    });
+  });
 }

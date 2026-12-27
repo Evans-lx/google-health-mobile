@@ -1,5 +1,6 @@
 import type { Config } from "./config.js";
 import { EncryptedTokenStore, type GoogleToken } from "./crypto-store.js";
+import { authEvent } from "./auth.js";
 
 const API_BASE = "https://health.googleapis.com";
 const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -11,12 +12,16 @@ const ALLOWED_DATA_TYPES = new Set([
 ]);
 
 const SESSION_DATA_TYPES = new Set(["sleep", "exercise"]);
+// Google Health dailyRollUp limits these metrics to 14 one-day windows.
+const SHORT_ROLLUPS = new Set(["total-calories", "heart-rate", "active-minutes"]);
+const DAY_MS = 86_400_000;
 const SAMPLE_DATA_TYPES = new Set([
   "heart-rate", "weight", "body-fat", "oxygen-saturation", "respiratory-rate"
 ]);
 
 export class GoogleHealthClient {
   readonly store: EncryptedTokenStore;
+  private refreshing?: Promise<GoogleToken>;
   constructor(private readonly config: Config) {
     this.store = new EncryptedTokenStore(config.tokenFile, config.encryptionKey, config.databaseUrl);
   }
@@ -60,16 +65,11 @@ export class GoogleHealthClient {
     const startDate = validateDate(start, "start");
     const endDate = validateDate(end, "end");
     if (endDate < startDate) throw new Error("end must not be before start");
-    const days = Math.round((endDate.getTime() - startDate.getTime()) / 86_400_000) + 1;
+    const days = Math.round((endDate.getTime() - startDate.getTime()) / DAY_MS) + 1;
     if (days > 90) throw new Error("Date range cannot exceed 90 days");
 
     if (aggregate && !SESSION_DATA_TYPES.has(dataType)) {
-      return this.request("POST", `/v4/users/me/dataTypes/${encodeURIComponent(dataType)}/dataPoints:dailyRollUp`, {
-        range: civilDateRange(start, nextDay(end)),
-        windowSizeDays: 1,
-        pageSize: Math.min(days, 90),
-        dataSourceFamily: "users/me/dataSourceFamilies/all-sources"
-      });
+      return this.dailyRollUp(dataType, startDate.getTime(), endDate.getTime() + DAY_MS);
     }
     return this.reconcile(dataType, dataPointFilter(dataType, start, nextDay(end)));
   }
@@ -93,6 +93,34 @@ export class GoogleHealthClient {
   }
 
   async disconnect(): Promise<void> { await this.store.clear(); }
+
+  private async dailyRollUp(dataType: string, start: number, endExclusive: number) {
+    const rollupDataPoints: unknown[] = [];
+    const limit = SHORT_ROLLUPS.has(dataType) ? 14 : 90;
+    const date = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+    // Match the upstream newest-first order, using half-open civil ranges.
+    for (let end = endExclusive; end > start; end -= limit * DAY_MS) {
+      const begin = Math.max(start, end - limit * DAY_MS);
+      const request = {
+        range: civilDateRange(date(begin), date(end)), windowSizeDays: 1,
+        pageSize: (end - begin) / DAY_MS, dataSourceFamily: "users/me/dataSourceFamilies/all-sources"
+      };
+      const seen = new Set<string>();
+      let pageToken: string | undefined;
+      do {
+        const page = await this.request("POST",
+          `/v4/users/me/dataTypes/${encodeURIComponent(dataType)}/dataPoints:dailyRollUp`, { ...request, pageToken }
+        ) as { rollupDataPoints?: unknown[]; nextPageToken?: string };
+        if (Array.isArray(page.rollupDataPoints)) rollupDataPoints.push(...page.rollupDataPoints);
+        pageToken = page.nextPageToken;
+        if (pageToken) {
+          if (seen.has(pageToken) || seen.size >= 90) throw new Error("Invalid Google Health pagination");
+          seen.add(pageToken);
+        }
+      } while (pageToken);
+    }
+    return { rollupDataPoints };
+  }
 
   private async reconcile(dataType: string, filter: string): Promise<Record<string, unknown>> {
     const dataPoints: unknown[] = [];
@@ -127,6 +155,8 @@ export class GoogleHealthClient {
       body: body ? JSON.stringify(body) : undefined
     });
     if (response.status === 401 && token.refresh_token) {
+      authEvent("google_api", "retry_after_401");
+      await response.body?.cancel();
       token = await this.refresh(token);
       response = await fetch(`${API_BASE}${path}`, {
         method,
@@ -134,10 +164,12 @@ export class GoogleHealthClient {
         body: body ? JSON.stringify(body) : undefined
       });
     }
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) authEvent("google_api", "rejected");
+      throw new Error(`Google Health API returned HTTP ${response.status}`);
+    }
     const text = await response.text();
-    const value = text ? JSON.parse(text) : {};
-    if (!response.ok) throw new Error(`Google Health API ${response.status}: ${JSON.stringify(value).slice(0, 600)}`);
-    return redact(value);
+    return redact(text ? JSON.parse(text) : {});
   }
 
   private async validToken(): Promise<GoogleToken> {
@@ -147,30 +179,54 @@ export class GoogleHealthClient {
     return token;
   }
 
-  private async refresh(previous: GoogleToken): Promise<GoogleToken> {
-    if (!previous.refresh_token) throw new Error("Refresh token is missing; reconnect Google Health.");
-    const refreshed = await this.tokenRequest(new URLSearchParams({
-      client_id: this.config.googleClientId,
-      client_secret: this.config.googleClientSecret,
-      grant_type: "refresh_token",
-      refresh_token: previous.refresh_token
-    }));
-    const merged = { ...previous, ...refreshed, refresh_token: refreshed.refresh_token ?? previous.refresh_token };
-    await this.store.write(merged);
-    return merged;
+  private refresh(previous: GoogleToken): Promise<GoogleToken> {
+    // A summary can start seven concurrent reads with the same expired Google token.
+    this.refreshing ??= this.store.refreshIfCurrent(previous, async (current) => {
+      if (!current.refresh_token) throw new Error("Refresh token is missing. Reconnect Google Health.");
+      const refreshed = await this.tokenRequest(new URLSearchParams({
+        client_id: this.config.googleClientId,
+        client_secret: this.config.googleClientSecret,
+        grant_type: "refresh_token",
+        refresh_token: current.refresh_token
+      }));
+      return {
+        ...current, ...refreshed,
+        refresh_token: refreshed.refresh_token ?? current.refresh_token,
+        scope: refreshed.scope ?? current.scope, token_type: refreshed.token_type ?? current.token_type
+      };
+    }).then((token) => {
+      authEvent("google_refresh", "success");
+      return token;
+    }).catch((error) => {
+      authEvent("google_refresh", error instanceof GoogleAuthorizationError ? error.reason : "unavailable");
+      throw error instanceof GoogleAuthorizationError ? error : new Error("Google refresh temporarily unavailable");
+    }).finally(() => { this.refreshing = undefined; });
+    return this.refreshing;
   }
 
   private async tokenRequest(body: URLSearchParams): Promise<GoogleToken> {
-    const response = await fetch(TOKEN_URL, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
+    const response = await fetch(TOKEN_URL, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body, signal: AbortSignal.timeout(12_000) });
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      const body = await response.json().catch(() => null) as { error?: unknown } | null;
+      throw new GoogleAuthorizationError(response.status, body?.error === "invalid_grant" ? "invalid_grant" : "rejected");
+    }
+    if (!response.ok) throw new Error(`Google OAuth returned HTTP ${response.status}`);
     const value = await response.json() as Record<string, unknown>;
-    if (!response.ok || typeof value.access_token !== "string") throw new Error(`Google OAuth ${response.status}: ${JSON.stringify(value).slice(0, 400)}`);
+    if (typeof value.access_token !== "string" || !value.access_token) throw new Error("Invalid Google OAuth response");
     return {
       access_token: value.access_token,
-      refresh_token: typeof value.refresh_token === "string" ? value.refresh_token : undefined,
+      refresh_token: typeof value.refresh_token === "string" && value.refresh_token ? value.refresh_token : undefined,
       token_type: typeof value.token_type === "string" ? value.token_type : undefined,
       scope: typeof value.scope === "string" ? value.scope : undefined,
       expires_at: typeof value.expires_in === "number" ? Math.floor(Date.now() / 1000) + value.expires_in : undefined
     };
+  }
+}
+
+class GoogleAuthorizationError extends Error {
+  constructor(status: number, readonly reason: "invalid_grant" | "rejected") {
+    super(`Google OAuth rejected the request (HTTP ${status})`);
   }
 }
 

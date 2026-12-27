@@ -2,6 +2,15 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { RequestHandler } from "express";
 import type { Config } from "./config.js";
 
+type Outcome = "valid" | "legacy" | "missing" | "malformed" | "expired" | "unknown" | "binding_mismatch"
+  | "success" | "invalid_request" | "missing_client_id" | "unavailable" | "cancelled" | "response_lost"
+  | "rejected" | "invalid_grant" | "pkce_failed" | "client_mismatch" | "retry_after_401";
+
+// Only fixed categories are logged. No headers, URLs, identifiers or fingerprints.
+export function authEvent(operation: "bearer" | "code" | "refresh" | "google_refresh" | "google_api", outcome: Outcome) {
+  console.info(JSON.stringify({ event: "oauth", operation, outcome }));
+}
+
 export function constantTimeEqual(left: string, right: string): boolean {
   const a = Buffer.from(left);
   const b = Buffer.from(right);
